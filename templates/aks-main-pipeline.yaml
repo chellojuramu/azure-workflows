@@ -1,0 +1,64 @@
+# azure-pipelines.yml (main pipeline)
+parameters:
+  - name: deploy_to
+    values: ['dev', 'uat', 'prod']
+  - name: VERSION
+    type: string
+  - name: JIRA_KEY
+    type: string
+  - name: CR_NUMBER
+    type: string
+    default: ''
+
+stages:
+  - stage: Deploy_DEV
+    condition: eq('${{ parameters.deploy_to }}', 'dev')
+    jobs:
+      - job: PromoteAndDeploy
+        steps:
+          - script: |
+              docker pull $(ACR_NAME)/catalogue:$(VERSION)
+              docker tag catalogue:$(VERSION) catalogue:$(Build.SourceVersion)
+              docker push $(ACR_NAME)/catalogue:$(Build.SourceVersion)
+          - task: HelmDeploy@0
+            inputs:
+              command: upgrade
+              chartType: 'FilePath'
+              chartPath: './helm/catalogue'
+              releaseName: 'catalogue'
+              arguments: '--atomic --wait --timeout=5m -f values-dev.yaml --set image.tag=$(Build.SourceVersion)'
+          - script: |
+              # Create Jira ticket via REST API
+              curl -u $(JIRA_USER):$(JIRA_TOKEN) -X POST ...
+
+  - stage: Deploy_UAT
+    dependsOn: Deploy_DEV
+    condition: and(succeeded(), eq('${{ parameters.deploy_to }}', 'uat'))
+    jobs:
+      - job: DeployUAT
+        steps:
+          - checkout: self
+            ref: $(VERSION)  # exact commit SHA
+          - task: HelmDeploy@0
+            inputs:
+              command: upgrade
+              arguments: '--atomic --wait --timeout=5m -f values-uat.yaml'
+
+  - stage: Deploy_PROD
+    dependsOn: Deploy_UAT
+    condition: and(succeeded(), eq('${{ parameters.deploy_to }}', 'prod'))
+    jobs:
+      - job: ValidateCR
+        steps:
+          - script: |
+              # Call ServiceNow API
+              response=$(curl -s -X GET "https://servicenow.com/api/now/table/change_request?number=${{ parameters.CR_NUMBER }}")
+              if [[ ! "$response" =~ "approved" ]]; then exit 1; fi
+      - job: DeployProd
+        steps:
+          - task: HelmDeploy@0
+            inputs:
+              arguments: '--atomic --wait --timeout=5m -f values-prod.yaml'
+          - script: |
+              git tag $(VERSION)
+              git push origin $(VERSION)
